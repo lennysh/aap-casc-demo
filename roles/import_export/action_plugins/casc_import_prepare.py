@@ -5,7 +5,10 @@
    (common/ first, then <env>/imports/), in any folder structure: filetree (<type>.d/),
    flat, or a mix.
 2. Checks for duplicate objects (same type and identity, e.g. a project with the same name
-   and organization) defined more than once, and fails early unless allowed.
+   and organization) defined more than once, and fails early unless allowed. Then checks that
+   no secret placeholder ({{ <prefix>_... }}) is shared by different objects whose names map to
+   the same export placeholder (e.g. "RH Insights" and "RH-Insights"), which would silently send
+   one object's secret to the other.
 3. Merges the plain files without templating (lists appended, mappings combined with later
    files winning per key, anything else last-wins), keeping !unsafe and !vault values, and
    applies the cross-version aliases and identity merges (import_export_var_aliases /
@@ -57,6 +60,7 @@ options:
   run_tags: {type: list, default: [all], description: "ansible_run_tags; anything but [all] limits the object types loaded."}
   skip_tags: {type: list, default: [], description: ansible_skip_tags; object types whose role matches are not loaded.}
   only_paths: {type: list, default: [], description: "Files/folders (absolute) to take object variables from; others only contribute helper variables and vaults."}
+  secrets_prefix: {type: str, default: vault, description: "secrets_as_variables_prefix; placeholder variables start with <prefix>_."}
   dispatch_role: {type: str, description: "FQCN of the dispatch role whose defaults map tags to variables (e.g. infra.aap_configuration.dispatch)."}
 """
 
@@ -113,6 +117,8 @@ def _merge_values(values):
 
 
 _OBJECT_VAR_RE = re.compile(r"^(aap|controller|gateway|eda|hub)_")
+# A Jinja reference to a variable, optionally followed by filters: {{ name }}, {{ name | default(omit) }}.
+_JINJA_REF_RE = re.compile(r"\{\{-?\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\|[^{}]*)?-?\}\}")
 _VAULT_HEADER = "$ANSIBLE_VAULT"
 
 
@@ -180,6 +186,25 @@ def _rename_keys(item, mapping):
     return item
 
 
+def _sanitize(value):
+    # Same as the export's filetree_vars.py, which builds <prefix>_<type>_<name>_<field>.
+    return re.sub(r"[^a-z0-9]", "_", str(value).lower())
+
+
+def _jinja_refs(value):
+    """Variable names referenced as {{ name ... }} in the strings of value, at any depth.
+    !unsafe and !vault strings are skipped (literal for AAP / ciphertext)."""
+    if isinstance(value, (_Unsafe, _Vault)):
+        return set()
+    if isinstance(value, str):
+        return set(_JINJA_REF_RE.findall(value)) if "{{" in value else set()
+    if isinstance(value, dict):
+        return {ref for v in value.values() for ref in _jinja_refs(v)}
+    if isinstance(value, list):
+        return {ref for v in value for ref in _jinja_refs(v)}
+    return set()
+
+
 def _conflicts(items):
     """Return the fields whose values differ between the given dicts."""
     fields = set()
@@ -245,6 +270,7 @@ class ActionModule(ActionBase):
         skip_check = set(args.get("skip_duplicate_check") or [])
         allow_duplicates = bool(args.get("allow_duplicates"))
         merge_keys = args.get("merge_keys") or {}
+        secrets_prefix = to_text(args.get("secrets_prefix") or "vault")
         run_tags = {str(t) for t in (args.get("run_tags") or ["all"])}
         skip_tags = {str(t) for t in (args.get("skip_tags") or [])}
         warnings = []
@@ -341,14 +367,18 @@ class ActionModule(ActionBase):
             parsed.append((path, text, data, encrypted))
 
         # --- Duplicate objects ---------------------------------------------------------------
+        def type_and_fields(var):
+            alias = alias_of.get(var)
+            obj_type = alias["target"] if alias else var
+            fields = identity_keys.get(obj_type) or identity_keys.get(var) or identity_keys.get("__default__") or ["name"]
+            return alias, obj_type, list(fields)
+
         objects = {}  # (type, identity) -> [(file, var, item)]
         for path, _text, data, _enc in parsed:
             for var, value in data.items():
                 if var in skip_check or not _OBJECT_VAR_RE.match(var) or not isinstance(value, list):
                     continue
-                alias = alias_of.get(var)
-                obj_type = alias["target"] if alias else var
-                fields = identity_keys.get(obj_type) or identity_keys.get(var) or identity_keys.get("__default__") or ["name"]
+                alias, obj_type, fields = type_and_fields(var)
                 for item in value:
                     if not isinstance(item, dict) or item.get(fields[0]) is None:
                         continue
@@ -396,6 +426,98 @@ class ActionModule(ActionBase):
                 % (len(consistent), describe(consistent, False))
             )
 
+        # Plain files re-read without Ansible's loader, keeping !unsafe / !vault tags; only the
+        # keys left after tag and file selection.
+        raw_data = {}  # index into parsed -> {key: value}
+        for i, (path, text, data, encrypted) in enumerate(parsed):
+            if encrypted:
+                continue
+            try:
+                raw = yaml.load(text, Loader=_RawLoader) or {}
+            except yaml.YAMLError as exc:
+                raise AnsibleActionFail("Could not read %s: %s" % (self._rel(path, display_root), to_text(exc)))
+            raw_data[i] = {k: v for k, v in raw.items() if k in data}
+
+        # --- Secret placeholders shared by different objects -----------------------------------
+        # Exports name each secret <prefix>_<type>_<sanitize(name)>_<sanitize(field)>, so objects
+        # whose names sanitize the same ("RH Insights", "RH-Insights") get the same variable and
+        # one would silently receive the other's secret. Only names containing the object's own
+        # sanitized name are considered (user-chosen shared variables aren't flagged). Values are
+        # never shown, only variable names.
+        shared = {}  # variable -> {(type, fields, identity): {"name": raw name, "files": [file]}}
+        for i, (path, _text, data, _enc) in enumerate(parsed):
+            # Vault-encrypted files hold secrets, not objects; Ansible's view is used if one does.
+            source = raw_data.get(i, data)
+            for var, value in source.items():
+                if not is_object(var) or not isinstance(value, list):
+                    continue
+                alias, obj_type, fields = type_and_fields(var)
+                for item in value:
+                    if not isinstance(item, dict):
+                        continue
+                    renamed = _rename_keys(item, alias.get("rename_keys") if alias else None)
+                    name = next((renamed.get(f) for f in [fields[0], "name", "username", "hostname"]
+                                 if renamed.get(f) is not None), None)
+                    if name is None:
+                        continue
+                    needle = "_" + _sanitize(name) + "_"
+                    refs = [r for r in _jinja_refs(item) if r.startswith(secrets_prefix + "_") and needle in r]
+                    if not refs:
+                        continue
+                    identity = tuple(to_text(renamed.get(f)) if renamed.get(f) is not None else None for f in fields)
+                    rel = self._rel(path, display_root)
+                    for ref in refs:
+                        entry = shared.setdefault(ref, {}).setdefault(
+                            (obj_type, tuple(fields), identity), {"name": to_text(name), "files": []})
+                        if rel not in entry["files"]:
+                            entry["files"].append(rel)
+
+        shared_errors, shared_warnings = [], []
+        for ref in sorted(shared):
+            users = shared[ref]
+            if len(users) < 2:
+                continue
+            objs = []
+            for (obj_type, fields, identity), info in sorted(users.items(), key=lambda kv: (kv[0][0], [to_text(v) for v in kv[0][2]])):
+                label = ", ".join("%s=%s" % (f, v) for f, v in zip(fields, identity) if v is not None)
+                objs.append({"type": obj_type, "identity": label, "file": ", ".join(info["files"]), "name": info["name"]})
+            # Different raw names that sanitize the same = an export placeholder collision.
+            by_sanitized = {}
+            for o in objs:
+                by_sanitized.setdefault(_sanitize(o["name"]), set()).add(o["name"])
+            collision = any(len(names) > 1 for names in by_sanitized.values())
+            entry = {"variable": ref, "objects": [{k: o[k] for k in ("type", "identity", "file")} for o in objs],
+                     "severity": "error" if collision and not allow_duplicates else "warning"}
+            (shared_errors if collision else shared_warnings).append(entry)
+
+        def describe_shared(entries):
+            lines = []
+            for e in entries:
+                lines.append("  %s" % e["variable"])
+                lines.extend("      %s [%s]  %s" % (o["type"], o["identity"], o["file"]) for o in e["objects"])
+            return "\n".join(lines)
+
+        if shared_errors:
+            message = (
+                "%d vault variable(s) are shared by different objects because their names map to the same "
+                "export placeholder:\n%s\n"
+                "Give each object its own variable: rename the placeholder in one file and add it to your vault "
+                "with that object's secret. Otherwise AAP gets the same secret for every object listed. "
+                "If they really share one secret, run import.sh with --allow-duplicates "
+                "(import_export_allow_duplicates=true) to import anyway."
+                % (len(shared_errors), describe_shared(shared_errors))
+            )
+            if not allow_duplicates:
+                result.update(failed=True, msg=message, shared_secret_vars=shared_errors + shared_warnings)
+                return result
+            warnings.append(message)
+        if shared_warnings:
+            warnings.append(
+                "%d vault variable(s) are shared by different objects with the same name (fine if they really "
+                "use the same secret; otherwise give each object its own variable):\n%s"
+                % (len(shared_warnings), describe_shared(shared_warnings))
+            )
+
         # --- Staging copy ------------------------------------------------------------------------
         values = {}  # key -> [value per plain file, in order]
         encrypted_keys = {}  # key -> encrypted file index
@@ -404,13 +526,8 @@ class ActionModule(ActionBase):
                 for key in data:
                     encrypted_keys[key] = i
                 continue
-            try:
-                raw = yaml.load(text, Loader=_RawLoader) or {}
-            except yaml.YAMLError as exc:
-                raise AnsibleActionFail("Could not read %s: %s" % (self._rel(path, display_root), to_text(exc)))
-            for key, value in raw.items():
-                if key in data:  # data has the keys left after tag selection
-                    values.setdefault(key, []).append(value)
+            for key, value in raw_data[i].items():
+                values.setdefault(key, []).append(value)
         for key, indexes in occurrences.items():
             in_vault = [i for i in indexes if parsed[i][3]]
             if in_vault and len(indexes) > 1:
@@ -456,6 +573,7 @@ class ActionModule(ActionBase):
             variables=sorted(set(occurrences) | set(merged)),
             duplicates_merged=len(consistent),
             duplicates_conflicting=len(conflicting),
+            shared_secret_vars=shared_errors + shared_warnings,
             tag_filtered=known_vars is not None,
             file_filtered=selected_files is not None,
             selected_files=sorted(self._rel(f, display_root) for f in (selected_files or [])),

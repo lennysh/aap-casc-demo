@@ -173,7 +173,7 @@ With `-f <path>` (repeatable), only the objects defined in the named files are l
 * `-f` replaces `-a` / `-t`; add `-t` to narrow it further. Helper variables and vault files are still loaded from every file, so Jinja references and secrets resolve.
 * The duplicate and preflight checks cover only what's loaded. See [Import a single file (or folder)](docs/HOW_TO.md#import-a-single-file-or-folder).
 
-Before connecting to AAP, import checks that no loaded object is defined more than once with different values (for example the same project in both `common/` and `imports/`) and stops with a list of the locations if one is. `--allow-duplicates` imports anyway; the last copy wins. See [How files are combined](docs/CONCEPTS.md#how-files-are-combined).
+Before connecting to AAP, import checks that no loaded object is defined more than once with different values (for example the same project in both `common/` and `imports/`) and stops with a list of the locations if one is. `--allow-duplicates` imports anyway; the last copy wins. See [How files are combined](docs/CONCEPTS.md#how-files-are-combined). It also stops if objects with different names share one vault placeholder because export mapped their names to the same variable (`RH Insights` and `RH-Insights`), so one would get the other's secret.
 
 It then runs a **preflight** check: every loaded object is resolved (Jinja variables, filters) and, if any can't be, import stops with the full list (for example every vault secret you haven't defined yet) before anything is sent to AAP, so an import never fails halfway through over a missing variable. `--skip-preflight` turns the check off.
 

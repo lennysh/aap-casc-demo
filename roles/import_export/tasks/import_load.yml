@@ -3,7 +3,8 @@
 # false) and <env>/imports/, in any folder structure (filetree <type>.d/ folders, flat files,
 # or a mix). Runs before authentication so problems are reported before touching AAP.
 #
-# casc_import_prepare (action_plugins/) checks for duplicate objects, then merges variables
+# casc_import_prepare (action_plugins/) checks for duplicate objects and for secret
+# placeholders shared by objects whose names map to the same export placeholder, then merges variables
 # defined in several files without templating them (lists appended, common/ first; dicts
 # combined, later files win per key; anything else keeps the last value) into a staging folder.
 # It also applies the cross-version aliases (import_export_var_aliases) and merges entries that
@@ -20,6 +21,8 @@
     skip_duplicate_check: "{{ import_export_skip_duplicate_check }}"
     allow_duplicates: "{{ import_export_allow_duplicates | bool }}"
     merge_keys: "{{ import_export_merge_keys[__auth_mode] | default({}) }}"
+    # Placeholder prefix: secrets shared by objects whose names export to the same placeholder fail.
+    secrets_prefix: "{{ secrets_as_variables_prefix | default('vault') }}"
     # With tags, load only the object types the selected tags import (mapping read from the
     # dispatch role), so unfinished files for other types don't break this run.
     run_tags: "{{ ansible_run_tags }}"

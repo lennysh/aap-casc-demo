@@ -5,7 +5,7 @@ action plugins `casc_import_prepare.py` / `casc_import_preflight.py`). No AAP is
 
 ```bash
 python3 -m pytest tests -q            # ~80 s
-python3 -m pytest tests -q -n auto    # ~15 s with pytest-xdist
+python3 -m pytest tests -q -n auto    # ~20 s with pytest-xdist
 ```
 
 Requirements: `pytest`, `ansible-core`, and the collections installed with
@@ -33,6 +33,11 @@ folder is missing are skipped.
   the named files/folders load while helper variables and vaults come from everywhere, combining
   with tags, duplicates elsewhere ignored, broken unnamed files, preflight scope, and the error
   for each kind of path import doesn't read.
+* `test_shared_secret_vars.py` covers secret placeholders shared by objects whose names export to
+  the same variable: different names fail (both objects listed), same name in two organizations
+  warns, user-chosen shared variables, `!unsafe`, `import_export_allow_duplicates`, `-t` / `-f`
+  excluding one object, custom `secrets_as_variables_prefix`, nested references with filters,
+  `aap_user_accounts`, and 2.4.
 * `test_prepare_units.py` unit-tests the pure helpers of `casc_import_prepare.py`.
 
 The harness uses its own `ansible.cfg` in a temp folder, so the repo's `ansible.cfg` (vault
