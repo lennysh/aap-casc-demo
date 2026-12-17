@@ -75,6 +75,9 @@ for ver in "${versions[@]}"; do
     echo "================================================"
     echo ""
     mkdir -p "$install_dir"
+    # Start clean so switching between --git and release (or dropping a collection
+    # from requirements) can't leave stale collections or *.info metadata behind.
+    rm -rf "$install_dir/ansible_collections"
     # Restrict galaxy to this path only so it doesn't treat collections in
     # ~/.ansible/collections or /usr/share/ansible/collections as "already
     # installed" and skip them. Each versioned dir must be self-contained.
